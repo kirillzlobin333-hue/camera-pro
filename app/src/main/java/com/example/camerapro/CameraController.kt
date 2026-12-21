@@ -3,6 +3,7 @@ package com.example.camerapro
 import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.ImageFormat
+import android.graphics.Rect
 import android.graphics.SurfaceTexture
 import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraCharacteristics
@@ -11,18 +12,22 @@ import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CameraMetadata
 import android.hardware.camera2.CaptureFailure
 import android.hardware.camera2.CaptureRequest
+import android.hardware.camera2.CaptureResult
+import android.hardware.camera2.TotalCaptureResult
 import android.media.ImageReader
 import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.Looper
+import android.os.SystemClock
 import android.util.Size
 import android.view.OrientationEventListener
 import android.view.Surface
 import android.view.SurfaceHolder
 import java.util.Locale
 import kotlin.math.abs
+import kotlin.math.roundToInt
 import kotlin.math.roundToLong
 
 class CameraSetup(
@@ -31,7 +36,20 @@ class CameraSetup(
     val sensorOrientation: Int,
     val continuousAf: Boolean,
     val previewSize: Size,
-    val jpegSize: Size
+    val jpegSize: Size,
+    val manual: Boolean,
+    val minIso: Int,
+    val maxIso: Int,
+    val minNs: Long,
+    val maxNs: Long,
+    val maxFrameNs: Long,
+    val evMin: Int,
+    val evMax: Int,
+    val evStep: Float,
+    val awbModes: List<Int>,
+    val minFocus: Float,
+    val maxZoom: Float,
+    val activeRect: Rect?
 )
 
 private fun Size.area(): Long = width.toLong() * height.toLong()
@@ -90,12 +108,17 @@ private fun errorText(code: Int): String = when (code) {
 }
 
 /** Вся работа с Camera2: выбор камеры, превью, съёмка JPEG. Публичные методы вызывать из главного потока. */
-class CameraController(context: Context, private val listener: Listener) {
+class CameraController(
+    context: Context,
+    private val controls: Controls,
+    private val listener: Listener
+) {
 
     interface Listener {
         fun onCameraStarted()
         fun onPhotoSaved(uri: Uri)
         fun onCameraError(message: String)
+        fun onExposure(ns: Long, iso: Int)
     }
 
     private val appContext = context.applicationContext
@@ -111,9 +134,15 @@ class CameraController(context: Context, private val listener: Listener) {
     @Volatile private var reader: ImageReader? = null
     @Volatile private var cameraDevice: CameraDevice? = null
     @Volatile private var session: CameraCaptureSession? = null
+    @Volatile private var previewSurface: Surface? = null
     @Volatile private var generation = 0
     @Volatile private var started = false
     @Volatile private var capturing = false
+
+    // Последний результат автоэкспозиции (нужен для режима S и для старта режима M)
+    @Volatile private var aeNs = 0L
+    @Volatile private var aeIso = 0
+    @Volatile private var lastReport = 0L
 
     /** Выбирает камеру и размеры. Разрешение на камеру для этого не нужно. */
     fun prepare(): CameraSetup? {
@@ -132,13 +161,38 @@ class CameraController(context: Context, private val listener: Listener) {
                 ?: previews.minByOrNull { it.area() }
                 ?: return null
             val afModes = chars.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES)
+            val caps = chars.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES)
+            val isoRange = chars.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)
+            val expRange = chars.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)
+            val evRange = chars.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE)
+            val evStep = chars.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP)
+            val zoom = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                chars.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)?.upper
+            } else {
+                chars.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM)
+            }
             return CameraSetup(
                 cameraId = id,
                 isFront = chars.get(CameraCharacteristics.LENS_FACING) == CameraMetadata.LENS_FACING_FRONT,
                 sensorOrientation = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90,
                 continuousAf = afModes?.contains(CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE) == true,
                 previewSize = preview,
-                jpegSize = jpeg
+                jpegSize = jpeg,
+                manual = caps?.contains(CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR) == true &&
+                    isoRange != null && expRange != null,
+                minIso = isoRange?.lower ?: 100,
+                maxIso = isoRange?.upper ?: 100,
+                minNs = expRange?.lower ?: 0L,
+                maxNs = expRange?.upper ?: 0L,
+                maxFrameNs = chars.get(CameraCharacteristics.SENSOR_INFO_MAX_FRAME_DURATION) ?: 0L,
+                evMin = evRange?.lower ?: 0,
+                evMax = evRange?.upper ?: 0,
+                evStep = evStep?.toFloat() ?: 0f,
+                awbModes = chars.get(CameraCharacteristics.CONTROL_AWB_AVAILABLE_MODES)?.toList()
+                    ?: listOf(CameraMetadata.CONTROL_AWB_MODE_AUTO),
+                minFocus = chars.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f,
+                maxZoom = zoom ?: 1f,
+                activeRect = chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
             ).also { setup = it }
         } catch (e: Exception) {
             return null
@@ -190,6 +244,7 @@ class CameraController(context: Context, private val listener: Listener) {
             val pair = Pair(session, cameraDevice)
             session = null
             cameraDevice = null
+            previewSurface = null
             pair
         }
         try { s?.close() } catch (e: Exception) { }
@@ -271,16 +326,137 @@ class CameraController(context: Context, private val listener: Listener) {
     }
 
     private fun startPreview(d: CameraDevice, s: CameraCaptureSession, surface: Surface, gen: Int) {
-        try {
+        previewSurface = surface
+        if (pushPreview(d, s, surface)) {
+            mainHandler.post { if (gen == generation) listener.onCameraStarted() }
+        } else {
+            fail(gen, "Не удалось запустить превью")
+        }
+    }
+
+    // Каждый раз собираем запрос заново, чтобы старые настройки не «залипали»
+    private fun pushPreview(d: CameraDevice, s: CameraCaptureSession, surface: Surface): Boolean {
+        return try {
             val b = d.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
             b.addTarget(surface)
-            if (setup?.continuousAf == true) {
-                b.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
-            }
-            s.setRepeatingRequest(b.build(), null, bgHandler)
-            mainHandler.post { if (gen == generation) listener.onCameraStarted() }
+            applyControls(b, controls, false)
+            s.setRepeatingRequest(b.build(), previewCallback, bgHandler)
+            true
         } catch (e: Exception) {
-            fail(gen, "Не удалось запустить превью: ${e.message}")
+            false
+        }
+    }
+
+    /** Применить текущие настройки к превью (вызывать после любого изменения Controls). */
+    fun refresh() {
+        val d = cameraDevice
+        val s = session
+        val surface = previewSurface
+        if (d != null && s != null && surface != null) pushPreview(d, s, surface)
+    }
+
+    /** Экспозиция, которую намерила автоматика: (выдержка в нс, ISO). */
+    fun metered(): Pair<Long, Int>? = if (aeNs > 0L && aeIso > 0) Pair(aeNs, aeIso) else null
+
+    private val previewCallback = object : CameraCaptureSession.CaptureCallback() {
+        override fun onCaptureCompleted(
+            session: CameraCaptureSession,
+            request: CaptureRequest,
+            result: TotalCaptureResult
+        ) {
+            val ns = result.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: return
+            val iso = result.get(CaptureResult.SENSOR_SENSITIVITY) ?: return
+            val c = controls
+            if (c.mode != Mode.M) {
+                aeNs = ns
+                aeIso = iso
+            }
+            val now = SystemClock.uptimeMillis()
+            if (now - lastReport < 250L) return
+            lastReport = now
+            val shownNs = if (c.mode == Mode.S || c.mode == Mode.M) c.shutterNs else ns
+            val shownIso = when (c.mode) {
+                Mode.M -> c.iso
+                Mode.S -> isoForShutter(c.shutterNs)
+                else -> iso
+            }
+            mainHandler.post { listener.onExposure(shownNs, shownIso) }
+        }
+    }
+
+    // Режим S: сохраняем яркость автомата, меняя ISO под выбранную выдержку
+    private fun isoForShutter(ns: Long): Int {
+        val s = setup ?: return 100
+        if (aeNs <= 0L || aeIso <= 0 || ns <= 0L) return s.minIso
+        return (aeIso.toDouble() * aeNs / ns).roundToInt().coerceIn(s.minIso, s.maxIso)
+    }
+
+    private fun manual(b: CaptureRequest.Builder, ns: Long, iso: Int) {
+        val s = setup ?: return
+        val t = ns.coerceIn(s.minNs, s.maxNs)
+        b.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_OFF)
+        b.set(CaptureRequest.SENSOR_EXPOSURE_TIME, t)
+        b.set(CaptureRequest.SENSOR_SENSITIVITY, iso.coerceIn(s.minIso, s.maxIso))
+        if (t > 33_000_000L && s.maxFrameNs > 0L) {
+            b.set(CaptureRequest.SENSOR_FRAME_DURATION, minOf(t, s.maxFrameNs))
+        }
+    }
+
+    private fun applyControls(b: CaptureRequest.Builder, c: Controls, still: Boolean) {
+        val s = setup ?: return
+        val auto = c.mode == Mode.AUTO
+
+        // Фокус
+        if (!auto && c.manualFocus && s.minFocus > 0f) {
+            b.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_OFF)
+            b.set(CaptureRequest.LENS_FOCUS_DISTANCE, c.focusDiopters.coerceIn(0f, s.minFocus))
+        } else if (s.continuousAf) {
+            b.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
+        }
+
+        // Баланс белого
+        if (!auto && c.wb != CameraMetadata.CONTROL_AWB_MODE_AUTO && s.awbModes.contains(c.wb)) {
+            b.set(CaptureRequest.CONTROL_AWB_MODE, c.wb)
+        }
+
+        // Зум
+        if (c.zoom > 1.001f) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                b.set(CaptureRequest.CONTROL_ZOOM_RATIO, c.zoom)
+            } else {
+                s.activeRect?.let { r ->
+                    val w = (r.width() / c.zoom).toInt()
+                    val h = (r.height() / c.zoom).toInt()
+                    b.set(
+                        CaptureRequest.SCALER_CROP_REGION,
+                        Rect(r.centerX() - w / 2, r.centerY() - h / 2, r.centerX() + w / 2, r.centerY() + h / 2)
+                    )
+                }
+            }
+        }
+
+        // Экспозиция
+        when (c.mode) {
+            Mode.AUTO -> {}
+            Mode.P -> b.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, c.ev)
+            Mode.S -> {
+                if (!s.manual) return
+                if (still) {
+                    manual(b, c.shutterNs, isoForShutter(c.shutterNs))
+                } else {
+                    b.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, c.ev)
+                }
+            }
+            Mode.M -> {
+                if (!s.manual) return
+                val cap = 333_000_000L
+                if (still || c.shutterNs <= cap) {
+                    manual(b, c.shutterNs, c.iso)
+                } else {
+                    // Превью не тормозим: берём 1/3 с и добираем яркость ISO
+                    manual(b, cap, (c.iso * c.shutterNs.toDouble() / cap).roundToInt())
+                }
+            }
         }
     }
 
@@ -295,9 +471,7 @@ class CameraController(context: Context, private val listener: Listener) {
         try {
             val b = d.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE)
             b.addTarget(r.surface)
-            if (st.continuousAf) {
-                b.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
-            }
+            applyControls(b, controls, true)
             b.set(CaptureRequest.JPEG_ORIENTATION, jpegOrientation(st, deviceOrientation))
             b.set(CaptureRequest.JPEG_QUALITY, 95.toByte())
             s.capture(b.build(), object : CameraCaptureSession.CaptureCallback() {
